@@ -5,11 +5,13 @@
 // 2. Push alerts for a route's new timetable notices
 // 3. An email when one of the services the site needs has been down for
 //    15 minutes (not for a moment's hiccup), once until it's been back up
-//    for 30 minutes
+//    for 30 minutes (lib/health.js). The weather counts as down only when
+//    there's no forecast at all, not when a recently saved one stands in.
 // New timetable PDFs are checked daily (daily.mjs).
 
 import { kvGetJsonMany, kvSetJson } from '../../lib/kv.js';
 import { headlineChances } from '../../lib/card.js';
+import { healthChecks, healthUpdate } from '../../lib/health.js';
 import { ROUTES } from '../../lib/routes.js';
 import { loadThresholds } from '../../lib/thresholds.js';
 import { ukDateStr } from '../../lib/timetable.js';
@@ -30,7 +32,8 @@ const ukParts = () => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { time
 // Each route's sailing chance for the rest of today, as its card headlines
 // it (lib/card.js headlineChances, with the same forecast, thresholds,
 // CalMac status and timetable). A forecast Open-Meteo refuses falls back to
-// the last one fetched, if recent (fetchForecast).
+// the last one fetched, if recent (fetchForecast). The forecast is returned
+// too, for the health checks.
 async function sailingChances({ dry, statusData }) {
   const [forecast, thresholds, timetable] = await Promise.allSettled([
     fetchForecast({ baseUrl: BASE_URL, save: !dry }),
@@ -38,71 +41,15 @@ async function sailingChances({ dry, statusData }) {
     getJson(`${BASE_URL}/api/timetable?date=${ukDateStr(0)}`, 20000),
   ]);
   const { wind, marine, saved, errors } = forecast.status === 'fulfilled' ? forecast.value : { wind: null, marine: null, saved: {}, errors: { wind: forecast.reason?.message } };
-  if (!wind) return { chances: {}, error: errors.wind };
+  const fetched = { wind, marine, errors };
+  if (!wind) return { chances: {}, error: errors.wind, forecast: fetched };
   const chances = headlineChances({
     wind, marine, status: statusData,
     timetable: timetable.status === 'fulfilled' ? timetable.value?.routes || null : null,
     thresholds: thresholds.status === 'fulfilled' ? thresholds.value.thresholds : null,
     hour: Number(ukParts().hour),
   });
-  return { chances, ...(Object.keys(saved).length && { savedMinutesAgo: saved }) };
-}
-
-// The services the site needs (as the Status tab checks them): those
-// failing, and those that couldn't be judged
-async function healthChecks(statusData) {
-  const failed = [];
-  const unknown = [];
-  // Tried again on a busy reply. Open-Meteo still turning this job away
-  // (429) is GitHub's shared address being rate-limited, not the site's
-  // weather failing (visitors' browsers fetch it themselves), so it
-  // doesn't count either way.
-  const check = async (name, url, what) => {
-    try {
-      const j = await getJson(url, 8000);
-      const one = Array.isArray(j) ? j[0] : j;
-      if (name === 'Weather API' && !one?.hourly?.windspeed_10m?.length) failed.push({ name, detail: 'Open-Meteo responded but returned no hourly data' });
-    } catch (e) {
-      if (/^HTTP 429\b/.test(e.message)) return unknown.push({ name, detail: 'rate-limited (429) from GitHub’s shared address' });
-      failed.push({ name, detail: /^HTTP/.test(e.message) ? `${e.message.split(' from ')[0]} — ${what} unavailable` : e.message });
-    }
-  };
-  await Promise.all([
-    check('Weather API', 'https://api.open-meteo.com/v1/forecast?latitude=57.0&longitude=-5.8&hourly=windspeed_10m&forecast_days=1', 'weather data'),
-    check('Marine / Wave API', 'https://marine-api.open-meteo.com/v1/marine?latitude=57.0&longitude=-5.8&hourly=wave_height&forecast_days=1', 'wave predictions'),
-  ]);
-  if (!statusData || statusData.fallback === true) {
-    failed.push({ name: 'CalMac Status API', detail: statusData?.error ? `API unavailable: ${statusData.error}` : 'API unavailable — app is showing fallback link to CalMac website' });
-  } else if (!statusData.routes?.length) {
-    failed.push({ name: 'CalMac Status API', detail: 'API responded but returned 0 routes' });
-  }
-  return { failed, unknown };
-}
-
-const EMAIL_AFTER_MS = 15 * 60 * 1000;
-const RECOVERED_AFTER_MS = 30 * 60 * 1000;
-
-// Each service's health over time, in Redis health_state:
-// { [service]: { failingSince, okSince, detail, emailedAt } }. A service is
-// emailed about once it's been failing since 15 minutes ago, and not again
-// until it's been working for 30 minutes, so a flicker sends nothing.
-function healthUpdate(state, { failed, unknown }, now) {
-  const next = {};
-  const names = new Set([...Object.keys(state || {}), ...failed.map(f => f.name), 'Weather API', 'Marine / Wave API', 'CalMac Status API']);
-  for (const name of names) {
-    const was = state?.[name] || {};
-    const fail = failed.find(f => f.name === name);
-    if (unknown.some(u => u.name === name)) next[name] = was;
-    else if (fail) next[name] = { failingSince: was.failingSince || now, okSince: null, detail: fail.detail, emailedAt: was.emailedAt || null };
-    else {
-      const okSince = was.okSince || now;
-      next[name] = { failingSince: null, okSince, detail: null, emailedAt: was.emailedAt && now - okSince < RECOVERED_AFTER_MS ? was.emailedAt : null };
-    }
-  }
-  const toEmail = Object.entries(next)
-    .filter(([, s]) => s.failingSince && now - s.failingSince >= EMAIL_AFTER_MS && !s.emailedAt)
-    .map(([name, s]) => ({ name, detail: `${s.detail} (since ${new Date(s.failingSince).toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })})` }));
-  return { next, toEmail };
+  return { chances, forecast: fetched, ...(Object.keys(saved).length && { savedMinutesAgo: saved }) };
 }
 
 const escape = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -159,8 +106,8 @@ async function sendHealthEmail(failedChecks) {
 
 async function alerts({ dry }) {
   const statusData = await getJson(`${BASE_URL}/api/status`, 15000).catch(err => ({ fallback: true, error: err.message, routes: [] }));
-  const { chances, error: forecastError, savedMinutesAgo } = await sailingChances({ dry, statusData });
-  const health = await healthChecks(statusData);
+  const { chances, error: forecastError, savedMinutesAgo, forecast } = await sailingChances({ dry, statusData });
+  const health = healthChecks(statusData, forecast);
   const known = new Set(ROUTES.map(r => r.name));
 
   // ── 1. Disruption pushes ──
