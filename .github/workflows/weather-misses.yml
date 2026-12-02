@@ -1,0 +1,34 @@
+# Where the forecast missed weather cancellations (scripts/jobs/weatherMisses.mjs):
+# by itself on the 1st of each month for the month before, or by hand for any
+# dates. The report (totals only) is in the run's summary. It reads only the
+# public site and Open-Meteo, so it needs no secrets.
+name: Weather misses
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: 'First day, YYYY-MM-DD (leave both empty for last month)'
+        required: false
+      to:
+        description: 'Last day, YYYY-MM-DD'
+        required: false
+  schedule:
+    - cron: '23 7 1 * *'
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./scripts/jobs/register.mjs scripts/jobs/weatherMisses.mjs
+        env:
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}

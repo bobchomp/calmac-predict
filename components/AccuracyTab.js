@@ -323,7 +323,9 @@ function CalibrationCard({ calibration, bands }) {
 // before each sailing (d.ahead), so days before 3 Nov 2026 have no figure
 function DailyCard({ byDay }) {
   const withResults = byDay.filter(d => d.ahead);
-  const items = byDay.map(d => {
+  // The chart starts on the first day with 6-hour figures
+  const first = byDay.findIndex(d => d.ahead);
+  const items = byDay.slice(Math.max(first, 0)).map(d => {
     const a = d.ahead;
     return {
       key: d.date, label: new Date(`${d.date}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }),

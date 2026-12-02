@@ -39,7 +39,9 @@ export async function runJob({ name, skipWithin }, job) {
       return writeSummary();
     }
     const dry = process.env.MODE === 'dry';
-    say(`## ${name}: ${dry ? 'dry run' : 'live'}${IS_DEV ? ' (dev)' : ''}`);
+    // A job's own modes (the tracker's rebuild) are named as they are
+    const mode = dry ? 'dry run' : process.env.MODE && process.env.MODE !== 'live' ? process.env.MODE : 'live';
+    say(`## ${name}: ${mode}${IS_DEV ? ' (dev)' : ''}`);
     const result = await job({ dry });
     say();
     say('```json');
